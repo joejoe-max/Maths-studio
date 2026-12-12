@@ -72,8 +72,8 @@ export default function App() {
     setInputPopup(s => ({ ...s, isOpen: false }));
   };
 
-  const handleInputCancel = () => {
-    inputResolveRef.current?.({ __assume_missing: true });
+  const handleInputCancel = (currentValues = {}) => {
+    inputResolveRef.current?.({ ...(currentValues || {}), __assume_missing: true });
     inputResolveRef.current = null;
     setInputPopup(s => ({ ...s, isOpen: false }));
   };

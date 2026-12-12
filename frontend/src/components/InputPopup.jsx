@@ -9,7 +9,7 @@ export default function InputPopup({ isOpen, fields, problemDescription, onSubmi
   useEffect(() => {
     if (!isOpen) return undefined;
     const handleKeyDown = (event) => {
-      if (event.key === 'Escape') onCancel();
+      if (event.key === 'Escape') onCancel(values);
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
@@ -66,7 +66,7 @@ export default function InputPopup({ isOpen, fields, problemDescription, onSubmi
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4"
-      onClick={(event) => { if (event.target === event.currentTarget) onCancel(); }}
+      onClick={(event) => { if (event.target === event.currentTarget) onCancel(values); }}
     >
       <motion.div
         initial={{ scale: 0.92, opacity: 0, y: 10 }}
@@ -87,7 +87,7 @@ export default function InputPopup({ isOpen, fields, problemDescription, onSubmi
               </p>
             </div>
           </div>
-          <button onClick={onCancel} className={`p-1.5 rounded-lg hover:bg-white/10 transition-colors ${mutedCls}`}>
+          <button onClick={() => onCancel(values)} className={`p-1.5 rounded-lg hover:bg-white/10 transition-colors ${mutedCls}`}>
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -165,7 +165,7 @@ export default function InputPopup({ isOpen, fields, problemDescription, onSubmi
         </div>
 
         <div className={`p-5 border-t ${headerBg} flex gap-3`}>
-          <button onClick={onCancel} className={`flex-1 px-4 py-2.5 rounded-xl font-bold text-sm uppercase tracking-wider transition-all ${cancelCls}`}>
+          <button onClick={() => onCancel(values)} className={`flex-1 px-4 py-2.5 rounded-xl font-bold text-sm uppercase tracking-wider transition-all ${cancelCls}`}>
             Use AI assumptions
           </button>
           <button
