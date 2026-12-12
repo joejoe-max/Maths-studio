@@ -32,3 +32,11 @@ python -m unittest discover -s backend/tests -p 'test_ai_orchestrator.py'
 python -m py_compile backend/main.py backend/engine/ai_orchestrator.py
 ```
 A live provider benchmark requires valid Gemini and Groq credentials. No secrets are committed.
+
+
+## Clarification and assumptions
+- Method selection is automatic; no method-selection popup interrupts solving.
+- Missing-parameter dialogs are emitted only when Gemini/Groq AI asks for clarification. Parser-generated missing-parameter prompts are disabled.
+- Closing the clarification dialog (X, Escape, backdrop, or the dismissal button) retries with `assume_missing=true`.
+- In assumption mode, AI must disclose every assumed value, unit, and rationale in a visible **Assumptions used** section. Assumptions are never presented as user-provided facts.
+- Safety-critical engineering results remain illustrative where key real-world design inputs are absent; the AI must state what needs professional verification.

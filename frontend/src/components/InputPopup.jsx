@@ -1,10 +1,19 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { AlertCircle, X, Plus, Trash2 } from 'lucide-react';
 
 export default function InputPopup({ isOpen, fields, problemDescription, onSubmit, onCancel, darkMode }) {
   const [values, setValues] = useState({});
   const [extraEquations, setExtraEquations] = useState([]);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') onCancel();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onCancel]);
 
   if (!isOpen) return null;
 
@@ -57,6 +66,7 @@ export default function InputPopup({ isOpen, fields, problemDescription, onSubmi
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+      onClick={(event) => { if (event.target === event.currentTarget) onCancel(); }}
     >
       <motion.div
         initial={{ scale: 0.92, opacity: 0, y: 10 }}
@@ -73,7 +83,7 @@ export default function InputPopup({ isOpen, fields, problemDescription, onSubmi
             <div>
               <h2 className={`text-base font-black uppercase tracking-tight ${textCls}`}>Input Required</h2>
               <p className={`text-xs mt-0.5 ${mutedCls}`}>
-                Please provide the missing values to proceed.
+                Add the missing values, or close this dialog to let the AI proceed with clearly stated assumptions.
               </p>
             </div>
           </div>
@@ -156,7 +166,7 @@ export default function InputPopup({ isOpen, fields, problemDescription, onSubmi
 
         <div className={`p-5 border-t ${headerBg} flex gap-3`}>
           <button onClick={onCancel} className={`flex-1 px-4 py-2.5 rounded-xl font-bold text-sm uppercase tracking-wider transition-all ${cancelCls}`}>
-            Cancel
+            Use AI assumptions
           </button>
           <button
             onClick={handleSubmit}

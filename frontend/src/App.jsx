@@ -73,7 +73,7 @@ export default function App() {
   };
 
   const handleInputCancel = () => {
-    inputResolveRef.current?.(false);
+    inputResolveRef.current?.({ __assume_missing: true });
     inputResolveRef.current = null;
     setInputPopup(s => ({ ...s, isOpen: false }));
   };
@@ -93,6 +93,7 @@ export default function App() {
       entryId: existingEntryId = null,
       supplementalParams = {},
       attachment = null,
+      assumeMissing = false,
     } = options;
 
     const ts = existingEntryId ? Date.now() : Date.now();
@@ -131,6 +132,7 @@ export default function App() {
       filename: attachment?.name || undefined,
       mime_type: attachment?.type || undefined,
       supplemental_params: supplementalParams || {},
+      assume_missing: Boolean(assumeMissing),
       history: [],
     };
 
@@ -174,16 +176,6 @@ export default function App() {
 
           if (data.type === 'needs_parameters') {
             interruption = { type: 'parameters', payload: data };
-            setEntries(prev => prev.map(e =>
-              e.id === entryId
-                ? { ...e, isProcessing: false, error: null }
-                : e
-            ));
-            break streamLoop;
-          }
-
-          if (data.type === 'needs_method_selection') {
-            interruption = { type: 'method', payload: data };
             setEntries(prev => prev.map(e =>
               e.id === entryId
                 ? { ...e, isProcessing: false, error: null }
@@ -249,41 +241,15 @@ export default function App() {
 
       if (interruption?.type === 'parameters') {
         const supplied = await askForMissingInputs(interruption.payload);
-        if (supplied === false) {
-          setEntries(prev => prev.map(e =>
-            e.id === entryId
-              ? { ...e, error: 'Calculation cancelled while waiting for more inputs.', isProcessing: false }
-              : e
-          ));
-          setIsProcessing(false);
-          return;
-        }
+        const proceedWithAssumptions = supplied?.__assume_missing === true;
+        const providedValues = Object.fromEntries(
+          Object.entries(supplied || {}).filter(([key]) => key !== '__assume_missing')
+        );
         setIsProcessing(false);
         await handleComputeQuery(query, {
           entryId,
-          supplementalParams: { ...(supplementalParams || {}), ...(supplied || {}) },
-          attachment,
-        });
-        return;
-      }
-
-      if (interruption?.type === 'method') {
-        const methods = interruption.payload?.methods || [];
-        const recommended = methods.find(method => method.recommended && method.feasible !== false)
-          || (methods.length === 1 && methods[0].feasible !== false ? methods[0] : null);
-        if (!recommended?.id) {
-          setEntries(prev => prev.map(e =>
-            e.id === entryId
-              ? { ...e, error: 'The engine could not automatically select a valid solution method.', isProcessing: false }
-              : e
-          ));
-          setIsProcessing(false);
-          return;
-        }
-        setIsProcessing(false);
-        await handleComputeQuery(query, {
-          entryId,
-          supplementalParams: { ...(supplementalParams || {}), method: recommended.id },
+          supplementalParams: { ...(supplementalParams || {}), ...providedValues },
+          assumeMissing: proceedWithAssumptions || assumeMissing,
           attachment,
         });
         return;

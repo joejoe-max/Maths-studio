@@ -41,11 +41,7 @@ from engine.problem_pipeline import (
     solver_domain_for,
     structured_error,
 )
-from engine.interaction import (
-    build_method_selection_event,
-    build_missing_parameters_event,
-    should_prompt_for_method,
-)
+
 from engine.solver_utils import (
     apply_standard_defaults,
     merge_params,
@@ -1162,9 +1158,15 @@ inside Maths Studio. Solve the actual problem, not merely classify it. Understan
 natural language, shorthand, equations, units, and linked sub-questions. Choose
 the method yourself; do not require a predefined problem_type or fixed schema.
 
-Never invent dimensions, loads, supports, boundary conditions, material
-properties, units, or design assumptions. If essential information is missing,
-return needs_clarification and ask only the smallest useful questions.
+Do not silently invent values. If essential information is missing, first return
+needs_clarification and ask only the smallest useful questions. If the request
+explicitly says to proceed with assumptions (the user dismissed the clarification
+dialog), choose reasonable, conventional assumptions where appropriate, label
+every assumed value and its rationale, and show how each assumption affects the
+calculation. Never present assumed values as user-provided facts. For
+safety-critical or real-world design, do not fabricate loads, site conditions,
+material grades, code criteria, or safety factors; provide only a clearly labelled
+illustrative calculation and state what must be verified.
 For numerical work show governing equations, substitutions, units, intermediate
 steps, and final result. Recheck arithmetic, signs, unit conversions, dimensions,
 and whether the result answers the request. State assumptions explicitly.
@@ -1181,7 +1183,8 @@ Return ONLY valid JSON:
     "status": "checked" | "not_applicable" | "uncertain",
     "notes": ["specific checks performed"]
   },
-  "clarifying_questions": ["essential missing information"]
+  "clarifying_questions": ["essential missing information"],
+  "assumptions": ["assumed value, unit, and rationale; empty when none"]
 }
 For numerical work use checked only if arithmetic and units/dimensions were
 actually reviewed. If you cannot meaningfully check, use uncertain.
@@ -1221,8 +1224,13 @@ def _parse_ai_solution(raw: str) -> dict | None:
     return None
 
 
-async def _ai_solve_subproblem(original_input: str, sub_problem: dict, history: list | None = None) -> dict | None:
-    """AI-first solve; invalid or uncertain model output falls through to Python."""
+async def _ai_solve_subproblem(
+    original_input: str,
+    sub_problem: dict,
+    history: list | None = None,
+    assume_missing: bool = False,
+) -> dict | None:
+    """AI-first solve; can transparently assume missing values after user dismissal."""
     context = {
         "original_user_input": original_input,
         "focused_sub_problem": sub_problem.get("input_summary") or sub_problem.get("raw_query") or original_input,
@@ -1231,9 +1239,20 @@ async def _ai_solve_subproblem(original_input: str, sub_problem: dict, history: 
         "requested_method_if_any": sub_problem.get("requested_method"),
     }
     try:
+        mode_instruction = (
+            "The user dismissed the request for missing details and chose to proceed. "
+            "Solve using defensible, conventional assumptions where appropriate. Do not "
+            "ask another clarification question. Return every assumed value, unit, and "
+            "rationale in the assumptions array and include a visible Assumptions used "
+            "section in the answer. For safety-critical real-world design, provide only "
+            "a clearly labelled illustrative calculation and state required inputs."
+            if assume_missing else
+            "If essential information is missing, ask the user before assuming it."
+        )
         raw = await _gemini_call(
             system_prompt=_AI_SOLVE_PROMPT,
-            user_message="Solve this problem using your own reasoning. Return only the required JSON.\n\n"
+            user_message=mode_instruction + "\n\nSolve this problem using your own reasoning. "
+                "Return only the required JSON.\n\n"
                 + json.dumps(context, ensure_ascii=False, default=str),
             history=history or [],
             temperature=0.1,
@@ -1242,6 +1261,21 @@ async def _ai_solve_subproblem(original_input: str, sub_problem: dict, history: 
         if result is None or result.get("status") == "unsupported":
             logger.warning("AI calculation response failed schema/verification checks.")
             return None
+        if result.get("status") == "solved":
+            assumptions = result.get("assumptions", [])
+            if not isinstance(assumptions, list):
+                return None
+            assumptions = [str(item).strip() for item in assumptions if str(item).strip()]
+            if assume_missing and not assumptions:
+                logger.warning("AI did not disclose assumptions after user chose assumption mode.")
+                return None
+            if assumptions:
+                result["answer_markdown"] = (
+                    result["answer_markdown"].rstrip()
+                    + "\n\n### Assumptions used\n"
+                    + "\n".join(f"- {item}" for item in assumptions)
+                )
+            result["assumptions"] = assumptions
         return result
     except Exception as exc:
         logger.warning("AI calculation chain unavailable; using Python fallback: %s", exc)
@@ -1431,9 +1465,6 @@ def _friendly_missing(missing: list) -> str:
 # Method catalogue — single source of truth (moved from frontend)
 # ──────────────────────────────────────────────────────────────────[...]
 
-_POPUP_DOMAINS = {"algebra", "calculus", "structural", "mechanics", "circuits", "thermo", "fluids"}
-
-
 # ──────────────────────────────────────────────────────────────────[...]
 # HTTP endpoints
 # ──────────────────────────────────────────────────────────────────[...]
@@ -1468,16 +1499,13 @@ async def analyze(request: Request):
     sub_spec = problem_spec.sub_problems[0] if problem_spec.sub_problems else None
     methods = [method.model_dump() for method in (sub_spec.feasible_methods if sub_spec else [])]
 
-    # Case A: single method → auto-select
-    # Case B: multiple methods + popup domain → ask user
-    # Case C/D: user-specified method handled in /solve
-    needs_selection = (
-        bool(sub_spec and should_prompt_for_method(sub_spec, _POPUP_DOMAINS))
+    # The solver chooses the method automatically; no frontend method dialog.
+    needs_selection = False
+    auto_selected = True
+    selected_method = (
+        sub_spec.requested_method or sub_spec.selected_method
+        if sub_spec else None
     )
-    auto_selected = not needs_selection
-    selected_method = None
-    if sub_spec and auto_selected:
-        selected_method = sub_spec.requested_method or sub_spec.selected_method
 
     return JSONResponse({
         "domain":            sub_spec.domain if sub_spec else None,
@@ -1516,6 +1544,7 @@ async def solve(request: Request):
     history    = raw_data.get("history", [])
     is_image   = input_type == "image"
     is_document = input_type == "document"
+    assume_missing = bool(raw_data.get("assume_missing", False))
 
     if not user_input and not is_image and not is_document:
         async def _empty():
@@ -1549,8 +1578,13 @@ async def solve(request: Request):
                 ai_attempted_direct = True
                 direct_result = await _ai_solve_subproblem(
                     user_input,
-                    {"input_summary": user_input, "raw_query": user_input},
+                    {
+                        "input_summary": user_input,
+                        "raw_query": user_input,
+                        "parameters": raw_data.get("supplemental_params", {}),
+                    },
                     history=history,
+                    assume_missing=assume_missing,
                 )
                 if direct_result and direct_result.get("status") == "solved":
                     verification = direct_result.get("verification") or {}
@@ -1565,7 +1599,11 @@ async def solve(request: Request):
                         "confidence": direct_result.get("confidence"),
                     })
                     return
-                if direct_result and direct_result.get("status") == "needs_clarification":
+                if (
+                    direct_result
+                    and direct_result.get("status") == "needs_clarification"
+                    and not assume_missing
+                ):
                     questions = [
                         str(question).strip()
                         for question in direct_result.get("clarifying_questions", [])
@@ -1712,14 +1750,10 @@ async def solve(request: Request):
                     sub["parameters"] = spec.parameters
                     sub["canonical_problem"] = spec.canonical.model_dump()
                     spec.requested_method = sub["requested_method"]
-                    if should_prompt_for_method(spec, _POPUP_DOMAINS):
-                        yield _evt(build_method_selection_event(spec))
-                        continue
                     method_error = ensure_requested_method(spec, sub["requested_method"])
                     if method_error:
                         yield _evt(method_error.model_dump())
                         continue
-                    missing_preview = build_missing_parameters_event(spec) if spec else None
                     parser_debug = {
                         "extracted_equations": [eq.normalized for eq in spec.equations],
                         "extracted_variables": spec.unknowns,
@@ -1727,7 +1761,7 @@ async def solve(request: Request):
                         "detected_domain": spec.domain,
                         "problem_type": spec.problem_type,
                         "routing_scores": [score.model_dump() for score in spec.canonical.domain_confidence],
-                        "missing_parameters": (missing_preview or {}).get("fields", []),
+                        "missing_parameters": [],
                     }
                     logger.info("Parser debug: %s", parser_debug)
                     yield _evt({
@@ -1748,7 +1782,10 @@ async def solve(request: Request):
                     })
 
                 if AI_FIRST_SOLVING and not ai_attempted_direct:
-                    ai_result = await _ai_solve_subproblem(solve_input, sub, history=history)
+                    ai_result = await _ai_solve_subproblem(
+                        solve_input, sub, history=history,
+                        assume_missing=assume_missing,
+                    )
                     if ai_result and ai_result.get("status") == "solved":
                         verification = ai_result.get("verification") or {}
                         yield _evt({
@@ -1762,7 +1799,11 @@ async def solve(request: Request):
                             "confidence": ai_result.get("confidence"),
                         })
                         continue
-                    if ai_result and ai_result.get("status") == "needs_clarification":
+                    if (
+                        ai_result
+                        and ai_result.get("status") == "needs_clarification"
+                        and not assume_missing
+                    ):
                         questions = [str(q).strip() for q in ai_result.get("clarifying_questions", []) if str(q).strip()]
                         fields = [
                             {"name": f"clarification_{i}", "label": q,
@@ -1778,11 +1819,6 @@ async def solve(request: Request):
                             "retryable": True, "retry_available": True,
                         })
                         continue
-
-                missing_event = missing_preview if spec else None
-                if missing_event:
-                    yield _evt(missing_event)
-                    continue
 
                 solver_fn = _get_solver(domain, problem_type, raw_query=solve_input, spec=spec)
                 if not solver_fn:
