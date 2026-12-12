@@ -80,16 +80,29 @@ async def execute_provider_chain(
     timeout_seconds: float,
     validator: Callable[[Any], bool] | None = None,
     circuits: ProviderCircuitRegistry = CIRCUITS,
+    max_total_seconds: float | None = None,
 ) -> tuple[Any, ProviderCandidate]:
-    """Try all eligible candidates in order, including on malformed responses."""
+    """Try eligible candidates in order within per-model and total deadlines."""
     attempts: list[dict[str, str]] = []
+    started = time.monotonic()
     for candidate in candidates:
+        remaining = (
+            max_total_seconds - (time.monotonic() - started)
+            if max_total_seconds is not None else timeout_seconds
+        )
+        if remaining <= 0:
+            attempts.append({"provider": candidate.provider, "model": candidate.model,
+                             "error": "total provider-chain deadline exhausted"})
+            break
         if circuits.is_open(candidate):
             attempts.append({"provider": candidate.provider, "model": candidate.model,
                              "error": "temporarily skipped by circuit breaker"})
             continue
         try:
-            result = await asyncio.wait_for(invoke(candidate), timeout=timeout_seconds)
+            result = await asyncio.wait_for(
+                invoke(candidate),
+                timeout=min(timeout_seconds, remaining),
+            )
             if not (validator(result) if validator else result is not None):
                 raise ValueError("provider returned an empty or invalid response")
             circuits.record_success(candidate)

@@ -4,12 +4,12 @@
 1. Normalize text, image OCR, or document text.
 2. Try the configured Gemini models in order for semantic understanding.
 3. If all eligible Gemini models fail or return unusable output, try Groq models in order.
-4. Ask the same AI provider chain to solve each sub-problem before using the legacy deterministic Python solver.
+4. For ordinary text questions, try AI directly on the unclassified request first. Only if the AI chain fails or returns unusable/uncertain output do we invoke semantic segmentation and the legacy deterministic Python solver. Image/document inputs still pass through extraction first.
 5. Accept AI output only when its structured response is valid and its self-check is not marked uncertain.
 6. If AI providers are unavailable or output is unusable, retain the existing Python solver path.
 
 ## Configuration
-- `GEMINI_MODELS`: ordered comma-separated Gemini model IDs. Default: `gemini-4-argon,gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-3.8-flash,gemini-3.5-flash-lite`.
+- `GEMINI_MODELS`: ordered comma-separated Gemini model IDs. Default: `gemini-4-neon,gemini-4-hydrogen,gemini-4-carbon,gemini-4-argon,gemini-3.8-flash,gemini-3.5-flash-lite`.
 - `GROQ_MODELS`: ordered comma-separated Groq model IDs.
 - `GROQ_MODEL`: compatibility setting (defaults to `openai/gpt-oss-120b`) and first Groq model when `GROQ_MODELS` is not supplied.
 - `GROQ_VISION_MODEL`: optional active Groq model with image-input support. Image failover is disabled unless this is explicitly configured.
@@ -17,7 +17,7 @@
 - Keep both API keys in backend environment variables only.
 
 ## Resilience
-- Each model attempt has a bounded timeout.
+- Each model attempt has a bounded timeout, and the complete provider chain has a shared deadline (`AI_CHAIN_TIMEOUT_SECONDS`, 55 seconds by default).
 - Rate limits, quota errors, 5xx errors, timeouts, unavailable model IDs, malformed output and other request failures advance to the next eligible candidate.
 - A per-model circuit breaker temporarily skips repeatedly failing candidates.
 - Retries are bounded by the finite candidate list; no infinite retry loops.

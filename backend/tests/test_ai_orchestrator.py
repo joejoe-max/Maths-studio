@@ -57,6 +57,24 @@ class ProviderOrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "done")
         self.assertEqual(selected.provider, "groq")
 
+    async def test_total_chain_deadline_stops_remaining_models(self):
+        candidates = [
+            ProviderCandidate("gemini", "slow"),
+            ProviderCandidate("gemini", "never-reached"),
+            ProviderCandidate("groq", "also-never-reached"),
+        ]
+        calls = []
+        async def invoke(candidate):
+            calls.append(candidate.model)
+            await asyncio.sleep(0.2)
+            return "late"
+        with self.assertRaises(ProviderChainError):
+            await execute_provider_chain(
+                candidates, invoke, timeout_seconds=1,
+                max_total_seconds=0.03,
+                circuits=ProviderCircuitRegistry(threshold=1))
+        self.assertEqual(calls, ["slow"])
+
     async def test_all_failures_raise_diagnostic(self):
         async def invoke(_candidate):
             raise RuntimeError("503 service unavailable")

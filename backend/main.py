@@ -69,7 +69,8 @@ MAX_REQUEST_BYTES         = int(os.environ.get("MAX_REQUEST_BYTES",         25 *
 MAX_CONCURRENT_SOLVES     = int(os.environ.get("MAX_CONCURRENT_SOLVES",     1000))
 RATE_LIMIT_WINDOW_SECONDS = int(os.environ.get("RATE_LIMIT_WINDOW_SECONDS", 60))
 RATE_LIMIT_MAX_REQUESTS   = int(os.environ.get("RATE_LIMIT_MAX_REQUESTS",   1000))
-ROUTER_TIMEOUT_SECONDS    = float(os.environ.get("ROUTER_TIMEOUT_SECONDS",  20.0))
+ROUTER_TIMEOUT_SECONDS    = float(os.environ.get("ROUTER_TIMEOUT_SECONDS",  12.0))
+AI_CHAIN_TIMEOUT_SECONDS  = float(os.environ.get("AI_CHAIN_TIMEOUT_SECONDS", 55.0))
 SOLVE_TIMEOUT_SECONDS     = float(os.environ.get("SOLVE_TIMEOUT_SECONDS",   45.0))
 EXPLAINER_PROVIDER        = os.environ.get("EXPLAINER_PROVIDER", "groq").lower()
 GROQ_API_KEY              = os.environ.get("GROQ_API_KEY", "")
@@ -118,7 +119,7 @@ GEMINI_MODELS = [
     model.strip()
     for model in os.environ.get(
         "GEMINI_MODELS",
-        "gemini-4-argon,gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-3.8-flash,gemini-3.5-flash-lite",
+        "gemini-4-neon,gemini-4-hydrogen,gemini-4-carbon,gemini-4-argon,gemini-3.8-flash,gemini-3.5-flash-lite",
     ).split(",") if model.strip()
 ]
 
@@ -453,6 +454,7 @@ async def _gemini_call(
     try:
         result, selected = await execute_provider_chain(
             candidates, invoke, timeout_seconds=ROUTER_TIMEOUT_SECONDS,
+            max_total_seconds=AI_CHAIN_TIMEOUT_SECONDS,
             validator=lambda value: isinstance(value, str) and bool(value.strip()),
         )
         logger.info("AI provider succeeded: %s/%s", selected.provider, selected.model)
@@ -757,7 +759,7 @@ def _enrich_semantic_routing(routing: dict, original_text: str) -> dict:
 async def _semantic_route_text(user_input: str, history: list | None = None) -> dict:
     if not _has_solvable_signal(user_input):
         return {"sub_problems": []}
-    if not gemini_client:
+    if not gemini_client and not GROQ_API_KEY:
         return _deterministic_routing_skeleton(user_input)
     try:
         raw = await _gemini_call(
@@ -1533,6 +1535,7 @@ async def solve(request: Request):
                 )
                 return
 
+            ai_attempted_direct = False
             if input_type == "data":
                 routing = {"sub_problems": [{
                     "id":            "p1",
@@ -1542,6 +1545,65 @@ async def solve(request: Request):
                     "parameters":    {"table_data": user_input},
                     "confidence":    1.0,
                 }]}
+            elif AI_FIRST_SOLVING and input_type == "text":
+                ai_attempted_direct = True
+                direct_result = await _ai_solve_subproblem(
+                    user_input,
+                    {"input_summary": user_input, "raw_query": user_input},
+                    history=history,
+                )
+                if direct_result and direct_result.get("status") == "solved":
+                    verification = direct_result.get("verification") or {}
+                    yield _evt({
+                        "type": "final",
+                        "problem_id": "p1",
+                        "answer": direct_result["answer_markdown"],
+                        "solver": "ai",
+                        "ai_assisted": True,
+                        "verification_status": verification.get("status", "uncertain"),
+                        "verification_notes": verification.get("notes", []),
+                        "confidence": direct_result.get("confidence"),
+                    })
+                    return
+                if direct_result and direct_result.get("status") == "needs_clarification":
+                    questions = [
+                        str(question).strip()
+                        for question in direct_result.get("clarifying_questions", [])
+                        if str(question).strip()
+                    ]
+                    fields = [
+                        {"name": f"clarification_{index}", "label": question,
+                         "placeholder": "Provide the missing information", "required": True}
+                        for index, question in enumerate(questions, start=1)
+                    ]
+                    yield _evt({
+                        "type": "needs_parameters",
+                        "stage": "ai_clarification",
+                        "problem_id": "p1",
+                        "message": "I need one or two details to solve this accurately.",
+                        "fields": fields,
+                        "missing_params": fields,
+                        "problem_description": user_input,
+                        "retryable": True,
+                        "retry_available": True,
+                    })
+                    return
+                try:
+                    routing = await route_and_extract(
+                        user_input,
+                        False,
+                        history,
+                        input_type=input_type,
+                        filename=filename,
+                        mime_type=mime_type,
+                        auxiliary_text=attached_text,
+                    )
+                except Exception as exc:
+                    yield _err(
+                        f"Hmm, I had trouble understanding the input: {exc}\n"
+                        "Try rephrasing and make sure you've included numbers and units."
+                    )
+                    return
             else:
                 try:
                     routing = await route_and_extract(
@@ -1685,7 +1747,7 @@ async def solve(request: Request):
                         "selected_method": spec.selected_method,
                     })
 
-                if AI_FIRST_SOLVING:
+                if AI_FIRST_SOLVING and not ai_attempted_direct:
                     ai_result = await _ai_solve_subproblem(solve_input, sub, history=history)
                     if ai_result and ai_result.get("status") == "solved":
                         verification = ai_result.get("verification") or {}
