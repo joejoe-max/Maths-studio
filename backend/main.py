@@ -33,6 +33,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from google import genai
 from google.genai import types
 
+from engine.ai_orchestrator import ProviderCandidate, ProviderChainError, execute_provider_chain
 from engine.problem_pipeline import (
     build_problem_spec,
     ensure_requested_method,
@@ -74,7 +75,16 @@ EXPLAINER_PROVIDER        = os.environ.get("EXPLAINER_PROVIDER", "groq").lower()
 GROQ_API_KEY              = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL                = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
 GROQ_CHAT_URL             = os.environ.get("GROQ_CHAT_URL", "https://api.groq.com/openai/v1/chat/completions")
-GROQ_TIMEOUT_SECONDS      = float(os.environ.get("GROQ_TIMEOUT_SECONDS", 12.0))
+GROQ_TIMEOUT_SECONDS      = float(os.environ.get("GROQ_TIMEOUT_SECONDS", 18.0))
+AI_FIRST_SOLVING          = os.environ.get("AI_FIRST_SOLVING", "1").strip().lower() not in {"0", "false", "no"}
+GROQ_VISION_MODEL         = os.environ.get("GROQ_VISION_MODEL", "").strip()
+GROQ_MODELS = [
+    model.strip()
+    for model in os.environ.get(
+        "GROQ_MODELS",
+        ",".join(filter(None, [GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"])),
+    ).split(",") if model.strip()
+]
 
 # ──────────────────────────────────────────────────────────────────[...]
 # App + shared state
@@ -105,10 +115,11 @@ except Exception as _ge:
     logger.warning(f"Gemini client init failed: {_ge} — deterministic canonical parsing will be used.")
 
 GEMINI_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
-    "gemini-1.5-flash",
+    model.strip()
+    for model in os.environ.get(
+        "GEMINI_MODELS",
+        "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon,gemini-3.8-flash,gemini-3.5-flash-lite",
+    ).split(",") if model.strip()
 ]
 
 
@@ -394,67 +405,63 @@ def _history_to_contents(history: list) -> list:
 
 async def _gemini_call(
     system_prompt: str,
-    user_message:  str,
-    history:       list | None = None,
-    image_b64:     str  | None = None,
-    image_mime:    str  | None = None,
-    temperature:   float       = 0.05,
+    user_message: str,
+    history: list | None = None,
+    image_b64: str | None = None,
+    image_mime: str | None = None,
+    temperature: float = 0.05,
 ) -> str:
-    contents = _history_to_contents(history or [])
-
+    """Exhaust configured Gemini models, then fail over to Groq."""
+    history = history or []
+    contents = _history_to_contents(history)
     if image_b64:
-        raw = image_b64.split(",")[1] if "," in image_b64 else image_b64
-        contents.append(types.Content(
-            role="user",
-            parts=[
-                types.Part.from_bytes(data=base64.b64decode(raw), mime_type=image_mime or "image/jpeg"),
-                types.Part.from_text(text=user_message),
-            ],
-        ))
+        raw = image_b64.split(",", 1)[1] if "," in image_b64 else image_b64
+        contents.append(types.Content(role="user", parts=[
+            types.Part.from_bytes(data=base64.b64decode(raw), mime_type=image_mime or "image/jpeg"),
+            types.Part.from_text(text=user_message),
+        ]))
     else:
-        contents.append(types.Content(
-            role="user",
-            parts=[types.Part.from_text(text=user_message)],
-        ))
+        contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_message)]))
 
-    if gemini_client is None:
-        raise RuntimeError("Gemini client not configured — provide GEMINI_API_KEY to enable AI routing.")
+    candidates: list[ProviderCandidate] = []
+    if gemini_client is not None:
+        candidates.extend(ProviderCandidate("gemini", model) for model in GEMINI_MODELS)
+    if GROQ_API_KEY:
+        if image_b64:
+            if GROQ_VISION_MODEL:
+                candidates.append(ProviderCandidate("groq", GROQ_VISION_MODEL, "vision"))
+        else:
+            candidates.extend(ProviderCandidate("groq", model) for model in GROQ_MODELS)
 
-    last_err = "Unknown error"
-    last_rate_limit: ModelRateLimitError | None = None
-    for model in GEMINI_MODELS:
-        try:
-            resp = await asyncio.wait_for(
-                asyncio.to_thread(
-                    gemini_client.models.generate_content,
-                    model=model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_prompt,
-                        temperature=temperature,
-                    ),
+    async def invoke(candidate: ProviderCandidate) -> str:
+        if candidate.provider == "gemini":
+            response = await asyncio.to_thread(
+                gemini_client.models.generate_content,
+                model=candidate.model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=temperature,
                 ),
-                timeout=ROUTER_TIMEOUT_SECONDS,
             )
-            return resp.text
+            return str(getattr(response, "text", "") or "").strip()
+        return await asyncio.to_thread(
+            _groq_provider_completion, system_prompt, user_message, history,
+            candidate.model, image_b64, image_mime,
+        )
 
-        except asyncio.TimeoutError:
-            last_err = "Gemini timed out"
-            continue
-        except Exception as exc:
-            last_err = str(exc)
-            rate_limit = _classify_model_rate_limit(last_err)
-            if rate_limit:
-                last_rate_limit = rate_limit
-                continue
-            break
-
-    if last_rate_limit:
-        raise last_rate_limit
-    raise RuntimeError(last_err)
+    try:
+        result, selected = await execute_provider_chain(
+            candidates, invoke, timeout_seconds=ROUTER_TIMEOUT_SECONDS,
+            validator=lambda value: isinstance(value, str) and bool(value.strip()),
+        )
+        logger.info("AI provider succeeded: %s/%s", selected.provider, selected.model)
+        return result
+    except ProviderChainError as exc:
+        logger.warning("AI provider chain exhausted: %s", exc)
+        raise RuntimeError(str(exc)) from exc
 
 
-# ──────────────────────────────────────────────────────────────────[...]
 # Validation + normalisation firewall  (runs after every Gemini call)
 # ──────────────────────────────────────────────────────────────────[...]
 
@@ -1079,51 +1086,166 @@ def _has_solvable_signal(text: str) -> bool:
 # ──────────────────────────────────────────────────────────────────[...]
 
 async def _explain_for_student(input_summary: str, raw_answer: str) -> str:
-    if EXPLAINER_PROVIDER != "groq" or not GROQ_API_KEY:
-        return raw_answer
-
     prompt = _EXPLAIN_PROMPT.format(input_summary=input_summary, raw_answer=raw_answer)
     try:
-        explained = await asyncio.to_thread(_groq_chat_completion, prompt)
-        return explained.strip()
+        explained = await _gemini_call(
+            system_prompt="You are an explainer only. Never change or recalculate numerical or symbolic results.",
+            user_message=prompt,
+            temperature=0.2,
+        )
+        return explained.strip() or raw_answer
     except Exception as exc:
-        logger.warning(f"Groq explainer failed, using raw engine answer: {exc}")
+        logger.warning("AI explanation failed; retaining solver answer: %s", exc)
         return raw_answer
 
 
-def _groq_chat_completion(prompt: str) -> str:
-    payload = {
-        "model": GROQ_MODEL,
-        "temperature": 0.2,
-        "max_tokens": 1400,
-        "messages": [
-            {
-                "role": "system",
-                "content": "You are an explainer only. Never change the engine's numerical or symbolic result.",
-            },
-            {"role": "user", "content": prompt},
-        ],
-    }
+def _groq_provider_completion(
+    system_prompt: str,
+    user_message: str,
+    history: list | None,
+    model: str,
+    image_b64: str | None = None,
+    image_mime: str | None = None,
+) -> str:
+    messages = [{"role": "system", "content": system_prompt}]
+    for item in history or []:
+        role = "assistant" if item.get("role") == "assistant" else "user"
+        content = str(item.get("content") or "").strip()
+        if content:
+            messages.append({"role": role, "content": content})
+    if image_b64:
+        raw = image_b64.split(",", 1)[1] if "," in image_b64 else image_b64
+        messages.append({"role": "user", "content": [
+            {"type": "text", "text": user_message},
+            {"type": "image_url", "image_url": {
+                "url": f"data:{image_mime or 'image/jpeg'};base64,{raw}"
+            }},
+        ]})
+    else:
+        messages.append({"role": "user", "content": user_message})
+
+    payload = {"model": model, "temperature": 0.1, "max_tokens": 6000, "messages": messages}
     request = urllib.request.Request(
-        GROQ_CHAT_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {GROQ_API_KEY}",
-            "Content-Type": "application/json",
-        },
+        GROQ_CHAT_URL, data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
         method="POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=GROQ_TIMEOUT_SECONDS) as response:
             data = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="ignore")[:300]
+        body = exc.read().decode("utf-8", errors="ignore")[:500]
         raise RuntimeError(f"Groq HTTP {exc.code}: {body}") from exc
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("Groq returned no completion choices.")
+    content = choices[0].get("message", {}).get("content", "")
+    if isinstance(content, list):
+        content = "\n".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+    if not str(content).strip():
+        raise RuntimeError("Groq returned an empty completion.")
+    return str(content).strip()
 
-    return data["choices"][0]["message"]["content"]
+
+def _groq_chat_completion(prompt: str) -> str:
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY is not configured.")
+    return _groq_provider_completion("You are a helpful assistant.", prompt, [], GROQ_MODEL)
 
 
-# ──────────────────────────────────────────────────────────────────[...]
+
+_AI_SOLVE_PROMPT = """
+You are the primary mathematical and engineering problem-solving intelligence
+inside Maths Studio. Solve the actual problem, not merely classify it. Understand
+natural language, shorthand, equations, units, and linked sub-questions. Choose
+the method yourself; do not require a predefined problem_type or fixed schema.
+
+Never invent dimensions, loads, supports, boundary conditions, material
+properties, units, or design assumptions. If essential information is missing,
+return needs_clarification and ask only the smallest useful questions.
+For numerical work show governing equations, substitutions, units, intermediate
+steps, and final result. Recheck arithmetic, signs, unit conversions, dimensions,
+and whether the result answers the request. State assumptions explicitly.
+For conceptual questions, answer directly. For safety-critical engineering,
+state limitations and never claim professional design certification.
+Do not claim independent verification: your verification is a model self-check.
+
+Return ONLY valid JSON:
+{
+  "status": "solved" | "needs_clarification" | "unsupported",
+  "answer_markdown": "worked solution or explanation",
+  "confidence": 0.0,
+  "verification": {
+    "status": "checked" | "not_applicable" | "uncertain",
+    "notes": ["specific checks performed"]
+  },
+  "clarifying_questions": ["essential missing information"]
+}
+For numerical work use checked only if arithmetic and units/dimensions were
+actually reviewed. If you cannot meaningfully check, use uncertain.
+"""
+
+
+def _parse_ai_solution(raw: str) -> dict | None:
+    text = str(raw or "").strip()
+    text = re.sub(r"^\x60\x60\x60(?:json)?\s*", "", text, flags=re.MULTILINE)
+    text = re.sub(r"\s*\x60\x60\x60\s*$", "", text, flags=re.MULTILINE).strip()
+    candidates = [text, _extract_first_json_block(text), _truncate_to_last_brace(text)]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            payload = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        status = str(payload.get("status") or "").lower()
+        if status not in {"solved", "needs_clarification", "unsupported"}:
+            continue
+        if status == "solved":
+            answer = str(payload.get("answer_markdown") or "").strip()
+            verification = payload.get("verification")
+            if not answer or not isinstance(verification, dict):
+                continue
+            if str(verification.get("status") or "").lower() not in {"checked", "not_applicable"}:
+                continue
+            payload["answer_markdown"] = answer
+        if status == "needs_clarification":
+            questions = payload.get("clarifying_questions")
+            if not isinstance(questions, list) or not any(str(q).strip() for q in questions):
+                continue
+        return payload
+    return None
+
+
+async def _ai_solve_subproblem(original_input: str, sub_problem: dict, history: list | None = None) -> dict | None:
+    """AI-first solve; invalid or uncertain model output falls through to Python."""
+    context = {
+        "original_user_input": original_input,
+        "focused_sub_problem": sub_problem.get("input_summary") or sub_problem.get("raw_query") or original_input,
+        "canonical_context_if_available": sub_problem.get("canonical_problem") or {},
+        "known_parameters_if_available": sub_problem.get("parameters") or {},
+        "requested_method_if_any": sub_problem.get("requested_method"),
+    }
+    try:
+        raw = await _gemini_call(
+            system_prompt=_AI_SOLVE_PROMPT,
+            user_message="Solve this problem using your own reasoning. Return only the required JSON.\n\n"
+                + json.dumps(context, ensure_ascii=False, default=str),
+            history=history or [],
+            temperature=0.1,
+        )
+        result = _parse_ai_solution(raw)
+        if result is None or result.get("status") == "unsupported":
+            logger.warning("AI calculation response failed schema/verification checks.")
+            return None
+        return result
+    except Exception as exc:
+        logger.warning("AI calculation chain unavailable; using Python fallback: %s", exc)
+        return None
+
+
 # Solver dispatcher
 # ──────────────────────────────────────────────────────────────────[...]
 
@@ -1562,6 +1684,38 @@ async def solve(request: Request):
                         "capabilities": [method.id for method in spec.feasible_methods],
                         "selected_method": spec.selected_method,
                     })
+
+                if AI_FIRST_SOLVING:
+                    ai_result = await _ai_solve_subproblem(solve_input, sub, history=history)
+                    if ai_result and ai_result.get("status") == "solved":
+                        verification = ai_result.get("verification") or {}
+                        yield _evt({
+                            "type": "final",
+                            "problem_id": problem_id,
+                            "answer": ai_result["answer_markdown"],
+                            "solver": "ai",
+                            "ai_assisted": True,
+                            "verification_status": verification.get("status", "uncertain"),
+                            "verification_notes": verification.get("notes", []),
+                            "confidence": ai_result.get("confidence"),
+                        })
+                        continue
+                    if ai_result and ai_result.get("status") == "needs_clarification":
+                        questions = [str(q).strip() for q in ai_result.get("clarifying_questions", []) if str(q).strip()]
+                        fields = [
+                            {"name": f"clarification_{i}", "label": q,
+                             "placeholder": "Provide the missing information", "required": True}
+                            for i, q in enumerate(questions, start=1)
+                        ]
+                        yield _evt({
+                            "type": "needs_parameters", "stage": "ai_clarification",
+                            "problem_id": problem_id, "domain": domain, "problem_type": problem_type,
+                            "message": "I need one or two details to solve this accurately.",
+                            "fields": fields, "missing_params": fields,
+                            "problem_description": input_summary,
+                            "retryable": True, "retry_available": True,
+                        })
+                        continue
 
                 missing_event = missing_preview if spec else None
                 if missing_event:
