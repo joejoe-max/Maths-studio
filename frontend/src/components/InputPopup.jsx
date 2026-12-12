@@ -13,7 +13,7 @@ export default function InputPopup({ isOpen, fields, problemDescription, onSubmi
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onCancel]);
+  }, [isOpen, onCancel, values]);
 
   if (!isOpen) return null;
 
