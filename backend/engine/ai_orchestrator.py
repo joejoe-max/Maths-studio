@@ -63,7 +63,12 @@ class ProviderCircuitRegistry:
             cooldown = min(20, self.max_cooldown_seconds)
         else:
             cooldown = min(10, self.max_cooldown_seconds)
-        if circuit.failures >= self.threshold or cooldown >= self.max_cooldown_seconds:
+        # Rate limits and invalid credentials should open immediately; transient
+        # server/network failures need repeated evidence before being suppressed.
+        immediate = any(token in message for token in (
+            "401", "403", "unauthorized", "429", "rate limit", "quota",
+        ))
+        if immediate or circuit.failures >= self.threshold:
             circuit.open_until = current + cooldown
 
 CIRCUITS = ProviderCircuitRegistry()
