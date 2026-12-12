@@ -73,7 +73,7 @@ ROUTER_TIMEOUT_SECONDS    = float(os.environ.get("ROUTER_TIMEOUT_SECONDS",  20.0
 SOLVE_TIMEOUT_SECONDS     = float(os.environ.get("SOLVE_TIMEOUT_SECONDS",   45.0))
 EXPLAINER_PROVIDER        = os.environ.get("EXPLAINER_PROVIDER", "groq").lower()
 GROQ_API_KEY              = os.environ.get("GROQ_API_KEY", "")
-GROQ_MODEL                = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL                = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_CHAT_URL             = os.environ.get("GROQ_CHAT_URL", "https://api.groq.com/openai/v1/chat/completions")
 GROQ_TIMEOUT_SECONDS      = float(os.environ.get("GROQ_TIMEOUT_SECONDS", 18.0))
 AI_FIRST_SOLVING          = os.environ.get("AI_FIRST_SOLVING", "1").strip().lower() not in {"0", "false", "no"}
@@ -118,7 +118,7 @@ GEMINI_MODELS = [
     model.strip()
     for model in os.environ.get(
         "GEMINI_MODELS",
-        "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-pro-preview,gemini-flash-latest,gemini-pro-latest",
+        "gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash-lite,gemini-3.1-pro-preview,gemini-2.5-pro,gemini-2.5-flash",
     ).split(",") if model.strip()
 ]
 
